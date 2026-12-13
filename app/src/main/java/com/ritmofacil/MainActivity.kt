@@ -70,6 +70,7 @@ fun RitmoFacilScreen() {
     var nextId by remember { mutableStateOf(2) }
     var recordingTrack by remember { mutableStateOf<Int?>(null) }
     var recorder by remember { mutableStateOf<MediaRecorder?>(null) }
+    var vocalIdeaTrackId by remember { mutableStateOf<Int?>(null) }
     var permissionGranted by remember {
         mutableStateOf(ContextCompat.checkSelfPermission(context, Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED)
     }
@@ -164,9 +165,61 @@ fun RitmoFacilScreen() {
                         }
                     }
                 }
+                item {
+                    Card(colors = CardDefaults.cardColors(containerColor = Color(0xFF202432)), modifier = Modifier.fillMaxWidth()) {
+                        Column(Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                            Text("IDEIA VOCAL", color = Color.White, fontWeight = FontWeight.Bold)
+                            Text("Canta uma melodia ou faz um ritmo com a voz. A gravação fica guardada numa track separada.", color = Color(0xFFB8BDCC), style = MaterialTheme.typography.bodySmall)
+                            Button(
+                                onClick = {
+                                    val existing = vocalIdeaTrackId
+                                    if (existing != null && recordingTrack == existing) {
+                                        stopRecording()
+                                    } else {
+                                        val id = nextId
+                                        nextId++
+                                        tracks.add(VoiceTrack(id, "Ideia vocal"))
+                                        vocalIdeaTrackId = id
+                                        startRecording(id)
+                                    }
+                                },
+                                modifier = Modifier.fillMaxWidth()
+                            ) {
+                                Icon(if (vocalIdeaTrackId != null && recordingTrack == vocalIdeaTrackId) Icons.Default.Stop else Icons.Default.Mic, contentDescription = null)
+                                Text(if (vocalIdeaTrackId != null && recordingTrack == vocalIdeaTrackId) " Parar ideia vocal" else " Gravar ideia vocal")
+                            }
+                            Text("A conversão automática da voz em notas, batidas ou instrumentos por IA ainda precisa de um motor de análise ligado ao aplicativo. Esta etapa prepara e guarda a gravação; não simula uma conversão que ainda não existe.", color = Color(0xFFFFD18A), style = MaterialTheme.typography.bodySmall)
+                        }
+                    }
+                }
+                item { VirtualPianoKeyboard() }
                 item { InstrumentSequencer() }
             }
             Text("As gravações de voz ficam em faixas separadas. O sequenciador permite criar um padrão instrumental de 8 passos.", color = Color(0xFF9DA5B8), style = MaterialTheme.typography.bodySmall)
+        }
+    }
+}
+
+@Composable
+fun VirtualPianoKeyboard() {
+    val notes = listOf(
+        "Dó" to 261.63, "Ré" to 293.66, "Mi" to 329.63, "Fá" to 349.23,
+        "Sol" to 392.00, "Lá" to 440.00, "Si" to 493.88, "Dó+" to 523.25
+    )
+    Card(colors = CardDefaults.cardColors(containerColor = Color(0xFF202432)), modifier = Modifier.fillMaxWidth()) {
+        Column(Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+            Text("TECLADO DE MELODIAS", color = Color.White, fontWeight = FontWeight.Bold)
+            Text("Toca nas notas para experimentar melodias.", color = Color(0xFFB8BDCC), style = MaterialTheme.typography.bodySmall)
+            Row(horizontalArrangement = Arrangement.spacedBy(4.dp), modifier = Modifier.fillMaxWidth()) {
+                notes.forEach { (name, frequency) ->
+                    Button(
+                        onClick = { playSynth("tone", frequency) },
+                        modifier = Modifier.weight(1f).size(38.dp),
+                        contentPadding = androidx.compose.foundation.layout.PaddingValues(0.dp)
+                    ) { Text(name, style = MaterialTheme.typography.labelSmall) }
+                }
+            }
+            Text("Próxima evolução: gravar a sequência tocada e transformá-la numa pista MIDI.", color = Color(0xFFADB4C5), style = MaterialTheme.typography.bodySmall)
         }
     }
 }
@@ -238,7 +291,7 @@ fun InstrumentSequencer() {
     }
 }
 
-private fun playSynth(kind: String) {
+private fun playSynth(kind: String, toneFrequency: Double = 261.63) {
     Thread {
         val sampleRate = 44100
         val durationMs = when (kind) { "hat" -> 75; "snare" -> 130; "kick" -> 180; else -> 220 }
@@ -252,6 +305,7 @@ private fun playSynth(kind: String) {
                 "kick" -> sin(2.0 * PI * (105.0 - 55.0 * t / (durationMs / 1000.0)) * t) * envelope
                 "snare" -> (random.nextDouble(-1.0, 1.0) * 0.72 + sin(2.0 * PI * 185.0 * t) * 0.28) * envelope
                 "hat" -> random.nextDouble(-1.0, 1.0) * envelope * 0.45
+                "tone" -> sin(2.0 * PI * toneFrequency * t) * envelope * 0.65
                 else -> sin(2.0 * PI * 261.63 * t) * envelope * 0.65
             }
             samples[i] = (wave.coerceIn(-1.0, 1.0) * Short.MAX_VALUE).toInt().toShort()
