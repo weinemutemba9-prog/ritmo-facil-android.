@@ -4,6 +4,7 @@ import android.Manifest
 import android.content.pm.PackageManager
 import android.media.AudioAttributes
 import android.media.AudioFormat
+import android.media.AudioRecord
 import android.media.MediaRecorder
 import android.os.Build
 import android.os.Bundle
@@ -48,9 +49,14 @@ import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.core.content.ContextCompat
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import java.io.File
 import kotlin.math.PI
+import kotlin.math.ln
+import kotlin.math.roundToInt
 import kotlin.math.sin
 import kotlin.random.Random
 
@@ -193,6 +199,7 @@ fun RitmoFacilScreen() {
                     }
                 }
                 item { VirtualPianoKeyboard() }
+                item { VoiceMelodyAnalyzer(permissionGranted = permissionGranted, onRequestPermission = { permissionLauncher.launch(Manifest.permission.RECORD_AUDIO) }) }
                 item { InstrumentSequencer() }
             }
             Text("As gravações de voz ficam em faixas separadas. O sequenciador permite criar um padrão instrumental de 8 passos.", color = Color(0xFF9DA5B8), style = MaterialTheme.typography.bodySmall)
@@ -226,6 +233,142 @@ fun VirtualPianoKeyboard() {
 
 private val instrumentNames = listOf("Bombo", "Caixa", "Chimbal", "Piano")
 private val instrumentKinds = listOf("kick", "snare", "hat", "piano")
+
+
+@Composable
+fun VoiceMelodyAnalyzer(permissionGranted: Boolean, onRequestPermission: () -> Unit) {
+    val context = LocalContext.current
+    val scope = androidx.compose.runtime.rememberCoroutineScope()
+    var analyzing by remember { mutableStateOf(false) }
+    var detectedNotes by remember { mutableStateOf<List<String>>(emptyList()) }
+    var message by remember { mutableStateOf("Canta uma nota de cada vez, de forma clara, durante alguns segundos.") }
+
+    Card(colors = CardDefaults.cardColors(containerColor = Color(0xFF202432)), modifier = Modifier.fillMaxWidth()) {
+        Column(Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+            Text("TRANSFORMAR VOZ EM MELODIA", color = Color.White, fontWeight = FontWeight.Bold)
+            Text("O app vai ouvir uma pequena amostra e estimar as notas cantadas. Usa um ambiente silencioso.", color = Color(0xFFB8BDCC), style = MaterialTheme.typography.bodySmall)
+            Button(
+                enabled = !analyzing,
+                onClick = {
+                    if (!permissionGranted) {
+                        onRequestPermission()
+                    } else {
+                        scope.launch {
+                            analyzing = true
+                            message = "A ouvir e a analisar a tua voz..."
+                            val result = withContext(Dispatchers.IO) { captureAndDetectNotes() }
+                            detectedNotes = result
+                            message = if (result.isEmpty()) "Não consegui identificar notas estáveis. Tenta cantar uma nota de cada vez, mais perto do microfone." else "Notas estimadas a partir da gravação:"
+                            analyzing = false
+                        }
+                    }
+                },
+                modifier = Modifier.fillMaxWidth()
+            ) {
+                Icon(Icons.Default.Mic, contentDescription = null)
+                Text(if (analyzing) " A analisar..." else " Analisar melodia cantada")
+            }
+            Text(message, color = Color(0xFFB8BDCC), style = MaterialTheme.typography.bodySmall)
+            if (detectedNotes.isNotEmpty()) {
+                Text(detectedNotes.joinToString("  →  "), color = Color(0xFFB9A9FF), fontWeight = FontWeight.Bold)
+                OutlinedButton(onClick = {
+                    detectedNotes.forEachIndexed { index, note ->
+                        val frequency = noteFrequency(note)
+                        scope.launch {
+                            delay(index * 260L)
+                            withContext(Dispatchers.IO) { playSynth("tone", frequency) }
+                        }
+                    }
+                }) { Text("Ouvir sequência estimada") }
+            }
+            Text("Primeira versão: detecção de altura da voz no próprio telemóvel. Ainda não cria bateria automaticamente nem substitui uma IA musical avançada.", color = Color(0xFFFFD18A), style = MaterialTheme.typography.bodySmall)
+        }
+    }
+}
+
+private fun captureAndDetectNotes(): List<String> {
+    val sampleRate = 16000
+    val frameSize = 2048
+    val minBuffer = AudioRecord.getMinBufferSize(sampleRate, AudioFormat.CHANNEL_IN_MONO, AudioFormat.ENCODING_PCM_16BIT)
+    if (minBuffer <= 0) return emptyList()
+    val recorder = AudioRecord(MediaRecorder.AudioSource.MIC, sampleRate, AudioFormat.CHANNEL_IN_MONO, AudioFormat.ENCODING_PCM_16BIT, maxOf(minBuffer, frameSize * 2))
+    val frame = ShortArray(frameSize)
+    val notes = mutableListOf<String>()
+    try {
+        if (recorder.state != AudioRecord.STATE_INITIALIZED) return emptyList()
+        recorder.startRecording()
+        val endAt = System.currentTimeMillis() + 2800L
+        while (System.currentTimeMillis() < endAt) {
+            var offset = 0
+            while (offset < frameSize) {
+                val read = recorder.read(frame, offset, frameSize - offset)
+                if (read <= 0) break
+                offset += read
+            }
+            if (offset == frameSize) {
+                val frequency = estimatePitch(frame, sampleRate)
+                if (frequency != null) {
+                    val note = frequencyToNote(frequency)
+                    if (notes.lastOrNull() != note) notes.add(note)
+                }
+            }
+        }
+    } catch (_: SecurityException) {
+        return emptyList()
+    } finally {
+        try { recorder.stop() } catch (_: Exception) { }
+        recorder.release()
+    }
+    return notes.take(12)
+}
+
+private fun estimatePitch(samples: ShortArray, sampleRate: Int): Double? {
+    val size = samples.size
+    var mean = 0.0
+    for (sample in samples) mean += sample
+    mean /= size
+    val values = DoubleArray(size) { (samples[it] - mean) / 32768.0 }
+    var energy = 0.0
+    for (v in values) energy += v * v
+    if (energy / size < 0.000015) return null
+
+    val minLag = sampleRate / 420
+    val maxLag = sampleRate / 70
+    var bestLag = -1
+    var bestScore = 0.0
+    for (lag in minLag..maxLag) {
+        var correlation = 0.0
+        var leftEnergy = 0.0
+        var rightEnergy = 0.0
+        for (i in 0 until size - lag) {
+            val a = values[i]
+            val b = values[i + lag]
+            correlation += a * b
+            leftEnergy += a * a
+            rightEnergy += b * b
+        }
+        val score = correlation / kotlin.math.sqrt((leftEnergy * rightEnergy).coerceAtLeast(1e-12))
+        if (score > bestScore) {
+            bestScore = score
+            bestLag = lag
+        }
+    }
+    return if (bestLag > 0 && bestScore > 0.55) sampleRate.toDouble() / bestLag else null
+}
+
+private fun frequencyToNote(frequency: Double): String {
+    val midi = (69 + 12 * (ln(frequency / 440.0) / ln(2.0))).roundToInt()
+    val names = listOf("Dó", "Dó#", "Ré", "Ré#", "Mi", "Fá", "Fá#", "Sol", "Sol#", "Lá", "Lá#", "Si")
+    return names[Math.floorMod(midi, 12)] + (midi / 12 - 1)
+}
+
+private fun noteFrequency(note: String): Double {
+    val names = listOf("Dó", "Dó#", "Ré", "Ré#", "Mi", "Fá", "Fá#", "Sol", "Sol#", "Lá", "Lá#", "Si")
+    val name = note.dropLastWhile { it.isDigit() }
+    val octave = note.takeLastWhile { it.isDigit() }.toIntOrNull() ?: 4
+    val midi = (octave + 1) * 12 + names.indexOf(name).coerceAtLeast(0)
+    return 440.0 * Math.pow(2.0, (midi - 69) / 12.0)
+}
 
 @Composable
 fun InstrumentSequencer() {
